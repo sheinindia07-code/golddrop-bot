@@ -18,7 +18,6 @@ PINS = ["500001","509412","501101","505532","500034"]
 FIRST_NAMES = ["Aarav","Priya","Vikram","Rahul","Sai","Rohit","Kiran","Vamsi","Ravi","Neha","Ananya"]
 LAST_NAMES = ["Sharma","Reddy","Kumar","Gupta","Rao","Verma","Patel","Naidu"]
 
-# Catbox images (hosting ready)
 WIN_IMG  = "https://files.catbox.moe/ylacu4.jpg"
 LOSE_IMG = "https://files.catbox.moe/iu6el6.jpg"
 PHOTO    = os.getenv("PHOTO_URL", "https://files.catbox.moe/c4j329.jpg")
@@ -28,6 +27,19 @@ HEADERS = {
     "Accept": "*/*", "Origin": BASE_URL, "Referer": BASE_URL + "/",
     "accept-language": "en-US,en;q=0.9",
 }
+
+# ---------------- Retry helper ----------------
+def safe_request(func, *args, retries=3, **kwargs):
+    last = None
+    for i in range(retries):
+        try:
+            kwargs.setdefault("timeout", 60)
+            return func(*args, **kwargs)
+        except Exception as e:
+            last = e
+            print(f"[retry {i+1}] {e}")
+            time.sleep(2)
+    raise last
 
 # ---------------- Helpers ----------------
 def b64fix(s): s=s.strip(); return s+"="*(-len(s)%4)
@@ -55,13 +67,15 @@ def get_photo():
     for p in [PHOTO, "/sdcard/Download/pack.jpg", "pack.jpg"]:
         if p and os.path.isfile(p): return open(p,"rb").read()
     if PHOTO.startswith("http"):
-        r=requests.get(PHOTO, timeout=30); r.raise_for_status(); return r.content
+        r = safe_request(requests.get, PHOTO)
+        return r.content
     raise Exception("Photo missing: PHOTO_URL set karo")
 
 def get_img(path):
     if path and os.path.isfile(path): return open(path,"rb").read()
     if path and path.startswith("http"):
-        r=requests.get(path, timeout=30); r.raise_for_status(); return r.content
+        r = safe_request(requests.get, path)
+        return r.content
     return None
 
 def clean_mobile(txt):
@@ -103,12 +117,12 @@ class Solver:
             task={"type":"TurnstileTaskProxyless","websiteUrl":url,"websiteURL":url,"websiteKey":sitekey}
             if k=="capsolver": task["type"]="AntiTurnstileTaskProxyLess"
             if k=="solvercf": task["type"]="TurnstileTask"
-            r=requests.post(b+"/createTask", json={"clientKey":self.key,"task":task}, timeout=30).json()
+            r = safe_request(requests.post, b+"/createTask", json={"clientKey":self.key,"task":task}).json()
             if r.get("errorId"): raise Exception(f"{k}: {r.get('errorDescription')}")
             tid=r.get("taskId")
             for _ in range(40):
                 time.sleep(3)
-                rr=requests.post(b+"/getTaskResult", json={"clientKey":self.key,"taskId":tid}, timeout=30).json()
+                rr = safe_request(requests.post, b+"/getTaskResult", json={"clientKey":self.key,"taskId":tid}).json()
                 if rr.get("status")=="ready":
                     sol=rr.get("solution") or {}
                     tok=sol.get("token") or sol.get("gRecaptchaResponse")
@@ -116,22 +130,29 @@ class Solver:
                 if rr.get("errorId"): raise Exception(f"{k}: {rr.get('errorDescription')}")
             raise Exception(f"{k} timeout")
         if k in ("2captcha","xsolve"):
-            r=requests.post(b+"/in.php", data={"key":self.key,"method":"turnstile","sitekey":sitekey,"pageurl":url,"json":1}, timeout=30).json()
+            r = safe_request(requests.post, b+"/in.php", data={"key":self.key,"method":"turnstile","sitekey":sitekey,"pageurl":url,"json":1}).json()
             if r.get("status")!=1: raise Exception(f"{k}: {r.get('request')}")
             cid=r["request"]
             for _ in range(40):
                 time.sleep(4)
-                rr=requests.get(b+"/res.php", params={"key":self.key,"action":"get","id":cid,"json":1}, timeout=30).json()
+                rr = safe_request(requests.get, b+"/res.php", params={"key":self.key,"action":"get","id":cid,"json":1}).json()
                 if rr.get("status")==1: return rr["request"]
                 if rr.get("request")!="CAPCHA_NOT_READY": raise Exception(f"{k}: {rr.get('request')}")
             raise Exception(f"{k} timeout")
 
 # ---------------- Telegram ----------------
 def tg(method, payload, files=None):
-    try:
-        if files: return requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=payload, files=files, timeout=30).json()
-        return requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=30).json()
-    except Exception as e: print("[tg]", e); return {"ok":False}
+    for attempt in range(3):
+        try:
+            if files:
+                r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=payload, files=files, timeout=45)
+            else:
+                r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=45)
+            return r.json()
+        except Exception as e:
+            print(f"[tg retry {attempt+1}] {e}")
+            time.sleep(2)
+    return {"ok":False}
 
 def send_msg(cid, text, kb=None):
     p={"chat_id":cid,"text":text,"parse_mode":"HTML","disable_web_page_preview":True}
@@ -226,7 +247,11 @@ def start_manual_claim(cid, mobile):
     per = st.get("persona") or make_persona(); st["persona"] = per
     st["mobile"] = mobile; st["claim_idx"] = 1; st["total"] = mode; st["waiting_otp"] = False
     send_msg(cid, msg_starting(1, mode, mobile, per), kb_active())
-    process_next_claim(cid)
+    try:
+        process_next_claim(cid)
+    except Exception:
+        time.sleep(3)
+        process_next_claim(cid)
 
 def process_next_claim(cid):
     st = USERS.get(cid, {}); idx = st.get("claim_idx", 1); total = st.get("total", 1)
@@ -236,22 +261,26 @@ def process_next_claim(cid):
     try:
         img = get_photo(); s = requests.Session(); s.headers.update(HEADERS)
         try:
-            ip = requests.get(f"https://pro.ip-api.com/json?key={IP_API_KEY}",
-                              headers={"User-Agent":HEADERS["User-Agent"],"Origin":BASE_URL,"Referer":BASE_URL+"/"}, timeout=20).json()
+            ip = safe_request(requests.get, f"https://pro.ip-api.com/json?key={IP_API_KEY}",
+                              headers={"User-Agent":HEADERS["User-Agent"],"Origin":BASE_URL,"Referer":BASE_URL+"/"}, retries=1).json()
         except: ip={"countryCode":"IN"}
-        r = s.post(f"{BASE_URL}/api/users", json={"masterKey":MASTER_KEY,"ipInfo":ip},
-                   headers={**HEADERS,"Content-Type":"application/json"}, timeout=30)
+        r = safe_request(s.post, f"{BASE_URL}/api/users", json={"masterKey":MASTER_KEY,"ipInfo":ip},
+                         headers={**HEADERS,"Content-Type":"application/json"})
         d = decode(r); uk, dk = str(d["userKey"]), d["dataKey"]
         s.cookies.set("gold-drop-id", uk, domain=DOMAIN)
-        s.post(f"{BASE_URL}/api/users/get-start/{uk}", headers={**HEADERS,"Content-Type":"application/json"}, data=b"", timeout=30)
-        token = solver.solve(f"{BASE_URL}/register", SITEKEY)
+        safe_request(s.post, f"{BASE_URL}/api/users/get-start/{uk}", headers={**HEADERS,"Content-Type":"application/json"}, data=b"")
+        try:
+            token = solver.solve(f"{BASE_URL}/register", SITEKEY)
+        except Exception as se:
+            send_msg(cid, f"❌ Solver error: {se}", kb_after())
+            st["claim_idx"] += 1; return
         payload = {"name":per["name"],"mobile":mobile,"email":per["email"],
                    "pincode":per["pincode"],"code":per["code"],
                    "terms_accepted":"1","token":token,"userKey":uk}
         enc = encode_payload(payload, dk)
-        r = s.post(f"{BASE_URL}/api/users/register/{uk}?t={int(time.time()*1000)}",
-                   files={"data":(None,enc),"img":("photo.jpg",img,"image/jpeg")},
-                   headers={k:v for k,v in HEADERS.items() if k.lower()!="content-type"}, timeout=60)
+        r = safe_request(s.post, f"{BASE_URL}/api/users/register/{uk}?t={int(time.time()*1000)}",
+                         files={"data":(None,enc),"img":("photo.jpg",img,"image/jpeg")},
+                         headers={k:v for k,v in HEADERS.items() if k.lower()!="content-type"})
         rd = decode(r)
         if rd.get("statusCode") != 200:
             send_msg(cid, f"❌ Claim #{idx} register fail: {rd.get('message')}", kb_after())
@@ -271,8 +300,8 @@ def finish_claim(cid, otp):
     try:
         s=pend["sess"]; uk=pend["uk"]; dk=pend["dk"]
         enc2 = encode_payload({"otp":otp,"userKey":uk}, dk)
-        r = s.post(f"{BASE_URL}/api/users/verify-otp/{uk}?t={int(time.time()*1000)}",
-                   json={"data":enc2}, headers={**HEADERS,"Content-Type":"application/json"}, timeout=45)
+        r = safe_request(s.post, f"{BASE_URL}/api/users/verify-otp/{uk}?t={int(time.time()*1000)}",
+                         json={"data":enc2}, headers={**HEADERS,"Content-Type":"application/json"})
         rr = decode(r)
         if rr.get("statusCode") == 200:
             win_type = str(rr.get("win_type") or "none").lower()
@@ -293,7 +322,11 @@ def finish_claim(cid, otp):
     if st["claim_idx"] <= total:
         time.sleep(1)
         send_msg(cid, msg_starting(st["claim_idx"], total, mobile, per), kb_active())
-        process_next_claim(cid)
+        try:
+            process_next_claim(cid)
+        except Exception:
+            time.sleep(3)
+            process_next_claim(cid)
     else:
         send_msg(cid, "✅ <b>Claims finished.</b>", kb_after())
 
